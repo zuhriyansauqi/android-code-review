@@ -11,6 +11,7 @@ from urllib.error import HTTPError, URLError
 
 import scripts.review_pr as review_pr
 from scripts.review_pr import (
+    ApiError,
     ReviewError,
     _check_rate_limit,
     _update_rate_limit,
@@ -18,6 +19,9 @@ from scripts.review_pr import (
     build_summary,
     cmd_post,
     cmd_search,
+    diff_from_files,
+    fenced,
+    fetch_diff,
     find_nearest_valid_line,
     get_token,
     parse_diff_lines,
@@ -28,7 +32,7 @@ SAMPLE_DIFF = """\
 diff --git a/app/src/main/java/com/example/Foo.kt b/app/src/main/java/com/example/Foo.kt
 --- a/app/src/main/java/com/example/Foo.kt
 +++ b/app/src/main/java/com/example/Foo.kt
-@@ -10,6 +10,8 @@ class Foo {
+@@ -10,4 +10,5 @@ class Foo {
      val x = 1
 +    val y = 2
 +    val z = 3
@@ -41,14 +45,14 @@ SAMPLE_MULTI_FILE_DIFF = """\
 diff --git a/A.kt b/A.kt
 --- a/A.kt
 +++ b/A.kt
-@@ -1,3 +1,4 @@
+@@ -1,2 +1,3 @@
  line1
 +added
  line3
 diff --git a/B.kt b/B.kt
 --- a/B.kt
 +++ b/B.kt
-@@ -5,3 +5,4 @@
+@@ -5,2 +5,3 @@
  old
 +new
  end
@@ -108,76 +112,100 @@ class TestParseDiffLines(unittest.TestCase):
         result = parse_diff_lines(SAMPLE_DIFF)
         self.assertIn("app/src/main/java/com/example/Foo.kt", result)
         entry = result["app/src/main/java/com/example/Foo.kt"]
-        line_map = entry["map"]
-        # +    val y = 2  → line 11 RIGHT
-        self.assertEqual(line_map[11], "RIGHT")
-        # -    val old = 5 → line 12 LEFT (deleted line on old side)
-        self.assertEqual(line_map[12], "LEFT")
-        # sorted list is pre-computed
-        self.assertEqual(entry["sorted"], sorted(entry["map"]))
+        self.assertEqual(entry["LEFT"], {10, 11, 12, 13})
+        self.assertEqual(entry["RIGHT"], {10, 11, 12, 13, 14})
 
     def test_multi_file(self):
         result = parse_diff_lines(SAMPLE_MULTI_FILE_DIFF)
-        self.assertIn("A.kt", result)
-        self.assertIn("B.kt", result)
-        self.assertEqual(result["A.kt"]["map"][2], "RIGHT")
-        self.assertEqual(result["B.kt"]["map"][6], "RIGHT")
+        self.assertEqual(result["A.kt"]["RIGHT"], {1, 2, 3})
+        self.assertEqual(result["B.kt"]["RIGHT"], {5, 6, 7})
 
     def test_empty_diff(self):
-        result = parse_diff_lines("")
-        self.assertEqual(result, {})
+        self.assertEqual(parse_diff_lines(""), {})
 
-    def test_context_lines_are_right(self):
-        result = parse_diff_lines(SAMPLE_DIFF)
-        entry = result["app/src/main/java/com/example/Foo.kt"]
-        # Context line "val x = 1" at new line 10
-        self.assertEqual(entry["map"][10], "RIGHT")
+    def test_metadata_and_marker_like_code(self):
+        diff = (
+            "diff --git a/A.kt b/A.kt\n"
+            "index abc..def 100644\n"
+            "--- a/A.kt\n+++ b/A.kt\n"
+            "@@ -10 +10 @@\n----old\n+++new\n"
+        )
+        self.assertEqual(parse_diff_lines(diff), {"A.kt": {"LEFT": {10}, "RIGHT": {10}}})
+
+    def test_removed_file(self):
+        diff = "--- a/A.kt\n+++ /dev/null\n@@ -3 +0,0 @@\n-old\n"
+        self.assertEqual(parse_diff_lines(diff), {"A.kt": {"LEFT": {3}, "RIGHT": set()}})
 
 
 class TestFindNearestValidLine(unittest.TestCase):
-    def _entry(self, lines_dict):
-        return {"map": lines_dict, "sorted": sorted(lines_dict)}
-
     def test_exact_match(self):
-        entry = self._entry({10: "RIGHT", 20: "RIGHT"})
-        line, side = find_nearest_valid_line(entry, 10)
-        self.assertEqual(line, 10)
-        self.assertEqual(side, "RIGHT")
+        self.assertEqual(find_nearest_valid_line([10, 11, 12], 11), 11)
 
     def test_snap_to_nearest(self):
-        entry = self._entry({10: "RIGHT", 30: "LEFT"})
-        line, side = find_nearest_valid_line(entry, 12)
-        self.assertEqual(line, 10)
+        self.assertEqual(find_nearest_valid_line([10, 11, 20], 13), 11)
 
-    def test_snap_up(self):
-        entry = self._entry({10: "RIGHT", 15: "LEFT"})
-        line, side = find_nearest_valid_line(entry, 13)
-        self.assertEqual(line, 15)
-
-    def test_too_far_returns_none(self):
-        entry = self._entry({10: "RIGHT"})
-        line, side = find_nearest_valid_line(entry, 50)
-        self.assertIsNone(line)
-        self.assertIsNone(side)
-
-    def test_empty_entry(self):
-        line, side = find_nearest_valid_line(None, 10)
-        self.assertIsNone(line)
-
-    def test_empty_map(self):
-        line, side = find_nearest_valid_line({"map": {}, "sorted": []}, 10)
-        self.assertIsNone(line)
+    def test_tie_prefers_lower_line(self):
+        self.assertEqual(find_nearest_valid_line([10, 14], 12), 10)
 
     def test_within_max_distance(self):
-        entry = self._entry({100: "RIGHT"})
-        # MAX_LINE_SNAP_DISTANCE is 20
-        line, _ = find_nearest_valid_line(entry, 120)
-        self.assertEqual(line, 100)
+        self.assertEqual(find_nearest_valid_line([100], 120), 100)
 
     def test_beyond_max_distance(self):
-        entry = self._entry({100: "RIGHT"})
-        line, _ = find_nearest_valid_line(entry, 121)
-        self.assertIsNone(line)
+        self.assertIsNone(find_nearest_valid_line([100], 121))
+
+    def test_empty(self):
+        self.assertIsNone(find_nearest_valid_line([], 10))
+
+
+class TestFenced(unittest.TestCase):
+    def test_plain_code_uses_three_backticks(self):
+        self.assertEqual(fenced("val x = 1"), "```kotlin\nval x = 1\n```")
+
+    def test_fence_outgrows_backticks_in_code(self):
+        block = fenced("```\nx\n```")
+        self.assertTrue(block.startswith("````kotlin\n"))
+        self.assertTrue(block.endswith("\n````"))
+
+
+class TestLargeDiffFallback(unittest.TestCase):
+    FILES = [
+        {"filename": "A.kt", "status": "modified", "additions": 1, "deletions": 0,
+         "patch": "@@ -1,2 +1,3 @@\n line1\n+added\n line3"},
+        {"filename": "New.kt", "status": "added", "additions": 1, "deletions": 0,
+         "patch": "@@ -0,0 +1 @@\n+fresh"},
+        {"filename": "Gone.kt", "status": "removed", "additions": 0, "deletions": 1,
+         "patch": "@@ -1 +0,0 @@\n-old"},
+        {"filename": "dir/Renamed B.kt", "previous_filename": "dir/Old B.kt",
+         "status": "renamed", "additions": 1, "deletions": 1,
+         "patch": "@@ -4 +4 @@\n-a\n+b"},
+        {"filename": "Huge.kt", "status": "modified", "additions": 9000, "deletions": 0},
+        {"filename": "logo.png", "status": "added", "additions": 0, "deletions": 0},
+    ]
+
+    def test_rebuilt_diff_parses_like_a_real_diff(self):
+        diff, missing = diff_from_files(self.FILES)
+        counts = {}
+        valid = parse_diff_lines(diff, counts)
+        self.assertEqual(valid["A.kt"]["RIGHT"], {1, 2, 3})
+        self.assertEqual(valid["New.kt"], {"LEFT": set(), "RIGHT": {1}})
+        self.assertEqual(valid["Gone.kt"], {"LEFT": {1}, "RIGHT": set()})
+        self.assertEqual(valid["dir/Renamed B.kt"], {"LEFT": {4}, "RIGHT": {4}})
+        self.assertEqual(counts, {"additions": 3, "deletions": 2})
+        self.assertEqual(missing, ["Huge.kt"])
+
+    @patch("scripts.review_pr.api_request")
+    def test_fetch_diff_falls_back_on_406(self, api):
+        api.side_effect = ApiError(406, '{"code":"too_large"}')
+        with patch("sys.stderr", new_callable=io.StringIO):
+            diff, source, missing = fetch_diff("/repos/o/r/pulls/1", lambda: self.FILES)
+        self.assertEqual(source, "file_patches")
+        self.assertIn("+++ b/A.kt", diff)
+        self.assertEqual(missing, ["Huge.kt"])
+
+    @patch("scripts.review_pr.api_request", side_effect=ApiError(404, "missing"))
+    def test_fetch_diff_raises_other_errors(self, _api):
+        with self.assertRaisesRegex(ReviewError, "API error 404"):
+            fetch_diff("/repos/o/r/pulls/1", lambda: self.FILES)
 
 
 class TestRateLimit(unittest.TestCase):
@@ -409,6 +437,20 @@ class TestBuildSummary(unittest.TestCase):
         self.assertNotIn("Warnings", summary)
         self.assertIn("🟢 Nits (1)", summary)
 
+    def test_looks_good_has_default_when_missing(self):
+        summary = build_summary({"findings": []}, self._pr(), "APPROVE")
+        self.assertIn("### ✅ Looks Good\n\n- No major issues outside the findings above", summary)
+
+    def test_body_stays_within_github_limit(self):
+        findings = {"findings": [
+            {"file": "A.kt", "line": 0, "severity": "warning", "title": "t",
+             "why": "w" * 600, "fix": "val x = 1\n" * 40}
+            for _ in range(200)
+        ]}
+        summary = build_summary(findings, self._pr(), "REQUEST_CHANGES")
+        self.assertLessEqual(len(summary), review_pr.MAX_BODY_CHARS - review_pr.BODY_HEADROOM)
+        self.assertIn("truncated", summary)
+
     def test_version_in_footer(self):
         findings = {"findings": [], "looks_good": ["ok"]}
         summary = build_summary(findings, self._pr(), "APPROVE")
@@ -449,14 +491,17 @@ class TestVerdictOverride(unittest.TestCase):
     def _cmd_post_event(self, severities, override=None):
         """Run cmd_post far enough to capture the review event it would send."""
         findings = {
+            "head_sha": "a" * 40,
+            "base_sha": "b" * 40,
+            "review_complete": True,
             "findings": [
-                {"file": "A.kt", "line": 1, "severity": s, "title": "t"}
+                {"file": "A.kt", "line": 2, "severity": s, "title": "t", "why": "impact"}
                 for s in severities
             ],
             "looks_good": ["ok"],
         }
         sent = []
-        diff = SAMPLE_DIFF
+        diff = SAMPLE_MULTI_FILE_DIFF
 
         def fake_api(path, method="GET", body=None, accept=None, max_retries=3):
             if accept and "diff" in accept:
@@ -464,11 +509,14 @@ class TestVerdictOverride(unittest.TestCase):
             if method == "POST" and path.endswith("/reviews"):
                 sent.append(body["event"])
                 return {}
-            if method == "POST":
-                return {}
+            if "/reviews?" in path:
+                return []
+            if path == "/user":
+                return {"id": 1}
             return {
-                "title": "T", "number": 1, "user": {"login": "dev"},
-                "head": {"sha": "abc"}, "changed_files": 1, "additions": 1, "deletions": 0,
+                "title": "T", "number": 1, "user": {"login": "dev", "id": 2},
+                "head": {"sha": "a" * 40}, "base": {"sha": "b" * 40},
+                "changed_files": 1, "additions": 1, "deletions": 0,
             }
 
         env = {"REVIEW_EVENT": override} if override is not None else {}
@@ -502,29 +550,155 @@ class TestVerdictOverride(unittest.TestCase):
             self._cmd_post_event(["warning"], override="LGTM")
 
 
-class TestIntegrationParseDiffAndSnap(unittest.TestCase):
-    """End-to-end: parse a diff then snap findings to valid lines."""
+class TestPublication(unittest.TestCase):
+    def setUp(self):
+        self.head = "a" * 40
+        self.base = "b" * 40
+        self.url = "https://github.com/u/r/pull/1"
+        self.pr = {
+            "head": {"sha": self.head}, "base": {"sha": self.base},
+            "title": "T", "number": 1, "user": {"login": "dev", "id": 2},
+            "changed_files": 1, "additions": 1, "deletions": 0,
+        }
+        self.findings = {
+            "head_sha": self.head, "base_sha": self.base, "review_complete": True,
+            "findings": [],
+        }
 
-    def test_snap_finding_to_diff(self):
-        valid = parse_diff_lines(SAMPLE_DIFF)
-        entry = valid["app/src/main/java/com/example/Foo.kt"]
-        # Finding at line 11 (exact match — added line)
-        line, side = find_nearest_valid_line(entry, 11)
-        self.assertEqual(line, 11)
-        self.assertEqual(side, "RIGHT")
+    def post(self, api):
+        with patch("scripts.review_pr.api_request", side_effect=api), \
+             patch.dict(os.environ, {"REVIEW_EVENT": ""}), \
+             patch("builtins.open", mock_open(read_data=json.dumps(self.findings))), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            cmd_post(self.url, "findings.json")
 
-    def test_snap_nearby(self):
-        valid = parse_diff_lines(SAMPLE_DIFF)
-        entry = valid["app/src/main/java/com/example/Foo.kt"]
-        # Line 9 is not in diff, should snap to nearest valid line
-        line, side = find_nearest_valid_line(entry, 9)
-        self.assertIsNotNone(line)
+    def test_invalid_findings_stop_before_api_calls(self):
+        self.findings = {}
+        api = MagicMock()
+        with self.assertRaises(ReviewError):
+            self.post(api)
+        api.assert_not_called()
 
-    def test_file_not_in_diff(self):
-        valid = parse_diff_lines(SAMPLE_DIFF)
-        entry = valid.get("nonexistent.kt")
-        line, side = find_nearest_valid_line(entry, 10)
-        self.assertIsNone(line)
+    def test_rejects_stale_revision_before_post(self):
+        self.pr["head"] = {"sha": "c" * 40}
+        api = MagicMock(return_value=self.pr)
+        with self.assertRaisesRegex(ReviewError, "older PR revision"):
+            self.post(api)
+        self.assertEqual(api.call_count, 1)
+
+    def test_rejects_revision_changed_while_preparing_review(self):
+        updated = {**self.pr, "base": {"sha": "c" * 40}}
+        api = MagicMock(side_effect=[self.pr, SAMPLE_MULTI_FILE_DIFF, {"id": 1}, [], updated])
+        with self.assertRaisesRegex(ReviewError, "revision changed"):
+            self.post(api)
+        self.assertFalse(any(call.kwargs.get("method") == "POST" for call in api.call_args_list))
+
+    def test_partial_review_and_outside_line_go_in_single_post(self):
+        self.findings.update(review_complete=False, findings=[
+            {"file": "A.kt", "line": 2, "side": "RIGHT", "severity": "warning",
+             "title": "Inline issue", "why": "Inline impact"},
+            {"file": "A.kt", "line": 99, "side": "LEFT", "severity": "warning",
+             "title": "Outside diff", "why": "Summary impact"},
+        ])
+        api = MagicMock(side_effect=[self.pr, SAMPLE_MULTI_FILE_DIFF, {"id": 1}, [], self.pr, {}])
+        self.post(api)
+        writes = [call.kwargs["body"] for call in api.call_args_list if call.kwargs.get("method") == "POST"]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0]["event"], "COMMENT")
+        self.assertEqual(writes[0]["commit_id"], self.head)
+        self.assertEqual(len(writes[0]["comments"]), 1)
+        self.assertIn("Summary impact", writes[0]["body"])
+        # Inline findings are indexed in the body, not repeated in full.
+        self.assertIn("Inline issue", writes[0]["body"])
+        self.assertNotIn("Inline impact", writes[0]["body"])
+
+    def fake_api(self, viewer={"id": 1}, reviews=None, posted=None):
+        def api(path, method="GET", body=None, accept=None):
+            if method == "POST":
+                posted.append(body)
+                return {}
+            if path == "/user":
+                if isinstance(viewer, Exception):
+                    raise viewer
+                return viewer
+            if "/reviews?" in path:
+                return reviews or []
+            if accept:
+                return SAMPLE_DIFF
+            return self.pr
+        return api
+
+    def test_near_miss_line_snaps_on_same_side(self):
+        self.findings["findings"] = [
+            {"file": "app/src/main/java/com/example/Foo.kt", "line": 16, "severity": "nit",
+             "title": "Snap me", "why": "w"},
+            {"file": "app/src/main/java/com/example/Foo.kt", "line": 40, "side": "LEFT",
+             "severity": "nit", "title": "Too far", "why": "far away"},
+        ]
+        posted = []
+        with patch("sys.stderr", new_callable=io.StringIO):
+            self.post(self.fake_api(posted=posted))
+        comments = posted[0]["comments"]
+        self.assertEqual([(c["line"], c["side"]) for c in comments], [(14, "RIGHT")])
+        self.assertIn("Reported at line 16", comments[0]["body"])
+        self.assertIn("far away", posted[0]["body"])
+
+    def test_own_pr_is_posted_as_comment(self):
+        self.findings["findings"] = [
+            {"file": "A.kt", "line": 0, "severity": "blocker", "title": "t", "why": "w"},
+        ]
+        posted = []
+        with patch("sys.stderr", new_callable=io.StringIO):
+            self.post(self.fake_api(viewer={"id": 2}, posted=posted))
+        self.assertEqual(posted[0]["event"], "COMMENT")
+        self.assertIn("would be 🔄 Request Changes", posted[0]["body"])
+
+    def test_unknown_viewer_still_posts_and_detects_duplicates(self):
+        posted = []
+        app_token = ApiError(403, "Resource not accessible by integration")
+        with patch("sys.stderr", new_callable=io.StringIO):
+            self.post(self.fake_api(viewer=app_token, posted=posted))
+            self.post(self.fake_api(viewer=app_token, posted=posted,
+                                    reviews=[{"body": posted[0]["body"], "user": {"id": 9}}]))
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0]["event"], "APPROVE")
+
+    def test_lost_response_and_rerun_detect_existing_review(self):
+        posted = []
+
+        def api(path, method="GET", body=None, accept=None):
+            if method == "POST":
+                posted.append({"body": body["body"], "user": {"id": 7}})
+                raise ReviewError("Network error")
+            if path == "/user":
+                return {"id": 7}
+            if "/reviews?" in path:
+                return posted
+            if accept:
+                return SAMPLE_MULTI_FILE_DIFF
+            return self.pr
+
+        self.post(api)
+        self.post(api)
+        self.assertEqual(len(posted), 1)
+
+    @patch("urllib.request.urlopen", side_effect=URLError("response lost"))
+    @patch("scripts.review_pr.get_token", return_value="fake-token")
+    def test_post_is_never_retried_by_transport(self, _token, urlopen):
+        with self.assertRaises(ReviewError):
+            api_request("/test", method="POST", body={"body": "review"})
+        urlopen.assert_called_once()
+
+    @patch("scripts.review_pr.api_request")
+    def test_fetch_file_uses_fork_and_exact_sha(self, api):
+        api.side_effect = [
+            {"head": {"sha": self.head, "repo": {"full_name": "fork/r"}}},
+            {"type": "file", "encoding": "base64", "content": "aGVsbG8="},
+        ]
+        with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            review_pr.cmd_fetch_file(self.url, "dir/A #.kt", self.head)
+        self.assertEqual(stdout.getvalue(), "hello\n")
+        api.assert_called_with(f"/repos/fork/r/contents/dir/A%20%23.kt?ref={self.head}")
 
 
 class TestCmdSearch(unittest.TestCase):
@@ -562,6 +736,7 @@ class TestCmdSearch(unittest.TestCase):
 
         import json
         output = json.loads(buf.getvalue())
+        self.assertEqual(output["scope"], "default_branch")
         self.assertEqual(output["total"], 2)
         self.assertEqual(len(output["results"]), 2)
         self.assertEqual(output["results"][0]["path"], "app/src/main/java/com/example/Caller.kt")
